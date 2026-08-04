@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import suppress
 from pathlib import Path
 
 from textual import on, work
@@ -67,6 +68,8 @@ class QwenCodeApp(App[None]):
         self.agent = Agent(config, self.client, self.runner)
         self.busy = False
         self.transcript = ""
+        self._render_requested = asyncio.Event()
+        self._render_task: asyncio.Task[None] | None = None
         self.chat = Markdown(id="chat")
         self.chat_scroll = VerticalScroll(self.chat, id="chat-scroll")
         self.status_widget = Static("connecting…", id="status")
@@ -92,6 +95,7 @@ class QwenCodeApp(App[None]):
         yield Footer()
 
     async def on_mount(self) -> None:
+        self._render_task = asyncio.create_task(self._render_chat())
         self.input_widget.focus()
         ok, message = await self.client.health()
         self.status_widget.update(message)
@@ -101,13 +105,26 @@ class QwenCodeApp(App[None]):
             self.log_message("*Ready. Describe a coding task; Qwen can inspect and edit this workspace.*")
 
     async def on_unmount(self) -> None:
+        if self._render_task is not None:
+            self._render_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._render_task
         await self.client.close()
+
+    async def _render_chat(self) -> None:
+        """Render the newest transcript without queueing an update per token."""
+        while True:
+            await self._render_requested.wait()
+            self._render_requested.clear()
+            transcript = self.transcript
+            await self.chat.update(transcript)
+            if self.chat.is_mounted:
+                self.chat_scroll.scroll_end(animate=False)
 
     def log_message(self, text: str) -> None:
         self.transcript += text
         if self.chat.is_mounted:
-            self.chat.update(self.transcript)
-            self.chat_scroll.scroll_end(animate=False)
+            self._render_requested.set()
 
     async def approve(self, command: str) -> bool:
         future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
@@ -174,7 +191,7 @@ class QwenCodeApp(App[None]):
     def action_clear(self) -> None:
         self.transcript = ""
         if self.chat.is_mounted:
-            self.chat.update("")
+            self._render_requested.set()
 
     def action_reset(self) -> None:
         self.agent.reset()
